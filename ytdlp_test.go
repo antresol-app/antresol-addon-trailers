@@ -86,6 +86,52 @@ func TestFetchArgs(t *testing.T) {
 	}
 }
 
+// A video that is not available in the viewer's country: the tool lists
+// every country it is available in. The fetch's error keeps the ERROR: line
+// and leaves the list out.
+func TestFetchErrorLeavesOutTheCountryList(t *testing.T) {
+	const reason = "ERROR: [site] abc123: The uploader has not made this video available in your country"
+	list := "This video is available in " + strings.Repeat("Andorra, Afghanistan, ", 100) + "Zimbabwe.\n" +
+		"You might want to use a VPN or a proxy server (with --proxy) to workaround.\n"
+	dir := t.TempDir()
+	y := &YtDlp{Bundled: filepath.Join(dir, "bundled"), ToolsDir: filepath.Join(dir, "tools"),
+		Run: func(cmd *exec.Cmd) error {
+			cmd.Stderr.Write([]byte(reason + "\n" + list))
+			return errors.New("exit status 1")
+		}}
+	err := y.Fetch(context.Background(), "https://video.example/v/1", filepath.Join(t.TempDir(), "k.mp4"), 720)
+	if err == nil {
+		t.Fatal("no error")
+	}
+	if want := "yt-dlp: exit status 1: " + reason; err.Error() != want {
+		t.Fatalf("error %q, want %q", err, want)
+	}
+	if strings.Contains(err.Error(), "Andorra") {
+		t.Fatalf("the list of countries is in the error: %v", err)
+	}
+}
+
+func TestErrorLine(t *testing.T) {
+	long := "ERROR: [site] abc: This video is available in " + strings.Repeat("Andorra, ", 200)
+	multi := "ERROR: " + strings.Repeat("я", 400) // two bytes each
+	for name, c := range map[string]struct{ output, want string }{
+		"empty":       {"", ""},
+		"blank":       {" \n\n", ""},
+		"one line":    {"ERROR: [site] abc: Video unavailable\n", "ERROR: [site] abc: Video unavailable"},
+		"no newline":  {"  ERROR: Video unavailable  ", "ERROR: Video unavailable"},
+		"first error": {"ERROR: first\nThis video is available in Andorra\nERROR: second\n", "ERROR: first"},
+		"after noise": {"WARNING: sign in\n\nERROR: [site] abc: gone\nmore\n", "ERROR: [site] abc: gone"},
+		"no ERROR":    {"\nTraceback (most recent call last):\n  File x\n", "Traceback (most recent call last):"},
+		"cut":         {long + "\n", long[:maxErrorText] + "…"},
+		// the cut is at a character's start, not inside the two bytes of one
+		"cut at a character": {multi, multi[:maxErrorText-1] + "…"},
+	} {
+		if got := errorLine(c.output); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+	}
+}
+
 func TestUpdateUsesTheCopyAndFallsBack(t *testing.T) {
 	f := &fakeTool{versions: map[string]string{}, updated: "2026.11.30"}
 	y := newTool(t, f)

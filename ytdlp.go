@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -24,6 +25,9 @@ const (
 	updateLimit = 2 * time.Minute
 	// maxFileSize caps one trailer.
 	maxFileSize = "400M"
+	// maxErrorText caps what a failed fetch's error says of the tool's
+	// output.
+	maxErrorText = 300
 )
 
 // format is the tool's format choice: H.264 video up to height with AAC
@@ -102,12 +106,43 @@ func (y *YtDlp) Fetch(ctx context.Context, url, dst string, maxHeight int) error
 		if stalled.Load() {
 			return fmt.Errorf("yt-dlp: no progress for %s", stall)
 		}
-		return fmt.Errorf("yt-dlp: %w: %s", err, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("yt-dlp: %w: %s", err, errorLine(stderr.String()))
 	}
 	if out := filepath.Join(dir, base+".mp4"); out != dst {
 		return os.Rename(out, dst)
 	}
 	return nil
+}
+
+// errorLine is what the tool's error output says in a fetch's error: its
+// first ERROR: line, else its first line that says anything, at most
+// maxErrorText bytes (and a «…» when cut). A video that is not available in
+// the viewer's country makes the tool list every country it is available in,
+// after the ERROR: line or at its end; that list is no use in a log.
+func errorLine(output string) string {
+	first := ""
+	for line := range strings.Lines(output) {
+		switch line = strings.TrimSpace(line); {
+		case line == "":
+		case strings.HasPrefix(line, "ERROR:"):
+			return capText(line, maxErrorText)
+		case first == "":
+			first = line
+		}
+	}
+	return capText(first, maxErrorText)
+}
+
+// capText is s cut to at most n bytes, at a character's start, with «…» in
+// place of what is cut.
+func capText(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "…"
 }
 
 // watchGrowth cancels (and sets the flag) once the files in dir have not
