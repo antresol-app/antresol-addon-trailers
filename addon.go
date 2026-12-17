@@ -19,8 +19,12 @@ const hookName = "trailers.fetch"
 const retryAfterMs = 1000
 
 // failedText is the refusal the user sees for a trailer that could not
-// be fetched, in the server's language.
-func failedText(locale string) string {
+// be fetched: in the language of the profile the core names in the hook's
+// user header (Lang), else the server's (ANTRESOL_LOCALE).
+func failedText(u *addonkit.User, locale string) string {
+	if u != nil && u.Lang != "" {
+		locale = u.Lang
+	}
 	if locale == "en" {
 		return "Couldn’t load the trailer"
 	}
@@ -33,7 +37,7 @@ func newHandler(env addonkit.Env, cfg Config, cache *Cache, ready *addonkit.Read
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", ready.Health)
 	hooks := &addonkit.HookMux{}
-	hooks.Handle(hookName, func(_ context.Context, _ *addonkit.User, in json.RawMessage) (any, error) {
+	hooks.Handle(hookName, func(_ context.Context, u *addonkit.User, in json.RawMessage) (any, error) {
 		var req addonkit.TrailerFetch
 		if err := json.Unmarshal(in, &req); err != nil {
 			return nil, err
@@ -48,7 +52,7 @@ func newHandler(env addonkit.Env, cfg Config, cache *Cache, ready *addonkit.Read
 		p, st, err := cache.Ask(req.Key, req.URL, height)
 		switch {
 		case err != nil:
-			return nil, addonkit.Refuse(failedText(env.Locale))
+			return nil, addonkit.Refuse(failedText(u, env.Locale))
 		case p == "":
 			return &addonkit.Answer{Status: http.StatusAccepted, Body: addonkit.TrailerPending{RetryAfterMs: retryAfterMs}}, nil
 		}

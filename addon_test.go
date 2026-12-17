@@ -109,10 +109,21 @@ func newEnv(t *testing.T, f *fakeFetcher, mut func(*Config)) *env {
 // hook asks trailers.fetch as the core does: its status and body.
 func (e *env) hook(key, url string, maxHeight int) (int, string) {
 	e.t.Helper()
+	return e.hookAs(key, url, maxHeight, "")
+}
+
+// hookAs is hook for the profile whose interface language is lang ("": the
+// core names no profile).
+func (e *env) hookAs(key, url string, maxHeight int, lang string) (int, string) {
+	e.t.Helper()
 	b, _ := json.Marshal(addonkit.TrailerFetch{Key: key, URL: url, MaxHeight: maxHeight})
 	r := httptest.NewRequest("POST", "/hooks/trailers.fetch", bytes.NewReader(b))
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("X-Antresol-Hook", "trailers.fetch")
+	if lang != "" {
+		u, _ := json.Marshal(addonkit.User{ID: 1, UID: "u1", Name: "A", Lang: lang})
+		r.Header.Set(addonkit.UserHeader, string(u))
+	}
 	w := httptest.NewRecorder()
 	e.h.ServeHTTP(w, r)
 	return w.Code, w.Body.String()
@@ -226,6 +237,14 @@ func TestHookFailureMemo(t *testing.T) {
 	code, body := e.hook(keyA, pageOf(keyA), 0)
 	if code != 409 || !strings.Contains(body, "Не удалось загрузить трейлер") {
 		t.Fatalf("%d %s", code, body)
+	}
+	// the refusal follows the profile's language (the server here is ru)
+	code, body = e.hookAs(keyA, pageOf(keyA), 0, "en")
+	if code != 409 || !strings.Contains(body, "Couldn’t load the trailer") || strings.Contains(body, "Не удалось") {
+		t.Fatalf("en: %d %s", code, body)
+	}
+	if code, body = e.hookAs(keyA, pageOf(keyA), 0, "ru"); code != 409 || !strings.Contains(body, "Не удалось загрузить трейлер") {
+		t.Fatalf("ru: %d %s", code, body)
 	}
 	// a day: still refused, not fetched again
 	now := time.Now()
