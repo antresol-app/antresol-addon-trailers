@@ -195,6 +195,7 @@ func TestToolGetsNoSecrets(t *testing.T) {
 	t.Setenv("LC_ALL", "")
 	t.Setenv("https_proxy", "http://proxy")
 	t.Setenv("SSL_CERT_FILE", "/ca.crt")
+	t.Setenv("LD_LIBRARY_PATH", "/ffmpeg/lib") // the merge's ffmpeg may need it
 	if err := y.Fetch(context.Background(), "https://video.example/v/1", dst, 720); err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +208,7 @@ func TestToolGetsNoSecrets(t *testing.T) {
 		if env == nil || strings.Contains(all, "ANTRESOL_") {
 			t.Errorf("%v gets %q", f.calls[i], env)
 		}
-		for _, want := range []string{"PATH=" + os.Getenv("PATH"), "https_proxy=http://proxy", "SSL_CERT_FILE=/ca.crt", "LANG=C.UTF-8", "TMPDIR=" + y.TmpDir + "/run-"} {
+		for _, want := range []string{"PATH=" + os.Getenv("PATH"), "https_proxy=http://proxy", "SSL_CERT_FILE=/ca.crt", "LD_LIBRARY_PATH=/ffmpeg/lib", "LANG=C.UTF-8", "TMPDIR=" + y.TmpDir + "/run-"} {
 			if !strings.Contains(all, want) {
 				t.Errorf("%v lacks %s: %q", f.calls[i], want, env)
 			}
