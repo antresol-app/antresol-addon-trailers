@@ -80,6 +80,11 @@ addonkit's `cmd/manifest` (`-require bin/yt-dlp` in the Makefile) refuses an arc
 yt-dlp, change `tools/ytdlp.lock` (the version and the sha256 of each
 asset, from the release's `SHA2-256SUMS`).
 
+`.github/workflows/ci.yml` runs the tests and the build on every push to
+`main` and every pull request. A tag `v<version>` matching `version` in
+`antresol-addon.json` runs `release.yml`, which attaches `dist/*` to the
+tag's release with the text of `NOTES.md`.
+
 ## Licence
 
 Licence: MIT
