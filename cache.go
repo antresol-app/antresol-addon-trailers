@@ -31,10 +31,17 @@ const (
 	maxQueued = 16
 	// fetchLimit bounds one fetch.
 	fetchLimit = 3 * time.Minute
-	// failMemo: a key whose fetch failed is refused for this long.
+	// failMemo: a key whose video cannot be had is refused for this long.
 	failMemo = 24 * time.Hour
-	// tmpAge: a temp directory older than this is a fetch that died.
+	// retryMemo: a key whose fetch failed for another reason (no network, a
+	// stall) is refused for this long, and for twice as long after every
+	// further failure, up to failMemo; then from the start.
+	retryMemo = 5 * time.Minute
+	// tmpAge: a temp directory older than this is of a fetch or a tool's
+	// command that died.
 	tmpAge = time.Hour
+	// tmpName: the temp directories' folder in the cache.
+	tmpName = ".tmp"
 	// touchEvery: a play marks its file (its mtime) at most this often.
 	touchEvery = time.Minute
 )
@@ -44,8 +51,15 @@ var keyRe = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
 
 func validKey(k string) bool { return keyRe.MatchString(k) }
 
-// errFailed: the key's fetch failed within failMemo.
+// errFailed: the key's fetch failed and it is too early to try again.
 var errFailed = errors.New("trailers: the fetch failed")
+
+// failure is a key's last failed fetch: when it was, and for how long the key
+// is refused after it.
+type failure struct {
+	at   time.Time
+	memo time.Duration
+}
 
 // Cache keeps fetched trailers in Dir as <key>.mp4: at most MaxBytes,
 // least recently played first out, none unplayed for MaxAge. A file's
@@ -65,8 +79,8 @@ type Cache struct {
 	once   sync.Once
 	sem    chan struct{}
 	mu     sync.Mutex
-	flight map[string]bool      // keys being fetched or waiting for a slot
-	failed map[string]time.Time // key → when its fetch failed
+	flight map[string]bool    // keys being fetched or waiting for a slot
+	failed map[string]failure // keys whose last fetch failed
 	bg     sync.WaitGroup
 	evict  sync.Mutex
 }
@@ -75,7 +89,7 @@ func (c *Cache) init() {
 	c.once.Do(func() {
 		c.sem = make(chan struct{}, fetchSlots)
 		c.flight = map[string]bool{}
-		c.failed = map[string]time.Time{}
+		c.failed = map[string]failure{}
 		if c.MaxBytes <= 0 {
 			c.MaxBytes = defaultMaxBytes
 		}
@@ -105,8 +119,8 @@ func (c *Cache) File(key string) (string, os.FileInfo) {
 	return p, st
 }
 
-// Ask is the state of key: its file when cached; errFailed within a day
-// of a failed fetch; otherwise "" and nil, after starting its fetch from
+// Ask is the state of key: its file when cached; errFailed for a
+// time after a failed fetch (failMemo, retryMemo); otherwise "" and nil, after starting its fetch from
 // url in the background (once per key at a time).
 func (c *Cache) Ask(key, url string, maxHeight int) (string, os.FileInfo, error) {
 	c.init()
@@ -115,11 +129,8 @@ func (c *Cache) Ask(key, url string, maxHeight int) (string, os.FileInfo, error)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if at, ok := c.failed[key]; ok {
-		if c.clock().Sub(at) < failMemo {
-			return "", nil, errFailed
-		}
-		delete(c.failed, key)
+	if f, ok := c.failed[key]; ok && c.clock().Sub(f.at) < f.memo {
+		return "", nil, errFailed
 	}
 	if c.flight[key] || len(c.flight) >= maxQueued {
 		return "", nil, nil
@@ -140,8 +151,18 @@ func (c *Cache) run(key, url string, maxHeight int) {
 	<-c.sem
 	c.mu.Lock()
 	delete(c.flight, key)
-	if err != nil {
-		c.failed[key] = c.clock()
+	switch {
+	case err == nil:
+		delete(c.failed, key)
+	case c.Ctx != nil && c.Ctx.Err() != nil: // the program's stop, no failure of the key
+	case errors.As(err, &permanentError{}):
+		c.failed[key] = failure{c.clock(), failMemo}
+	default:
+		memo := retryMemo
+		if last := c.failed[key].memo; last > 0 && last < failMemo {
+			memo = min(2*last, failMemo)
+		}
+		c.failed[key] = failure{c.clock(), memo}
 	}
 	c.mu.Unlock()
 	if err != nil {
@@ -152,7 +173,7 @@ func (c *Cache) run(key, url string, maxHeight int) {
 }
 
 func (c *Cache) download(key, url string, maxHeight int) error {
-	tmpRoot := filepath.Join(c.Dir, ".tmp")
+	tmpRoot := filepath.Join(c.Dir, tmpName)
 	if err := os.MkdirAll(tmpRoot, 0o755); err != nil {
 		return err
 	}
@@ -193,7 +214,7 @@ func (c *Cache) Played(p string, st os.FileInfo) {
 
 // Cleanup removes the files unplayed for MaxAge, then those played longest
 // ago while the cache is above MaxBytes (never keep, a file just fetched),
-// and temp directories of fetches that died.
+// and temp directories of fetches and commands that died.
 func (c *Cache) Cleanup(keep string) {
 	c.init()
 	c.evict.Lock()
@@ -239,7 +260,7 @@ func (c *Cache) Cleanup(keep string) {
 			total -= f.size
 		}
 	}
-	tmpRoot := filepath.Join(c.Dir, ".tmp")
+	tmpRoot := filepath.Join(c.Dir, tmpName)
 	if tmps, err := os.ReadDir(tmpRoot); err == nil {
 		for _, e := range tmps {
 			if info, err := e.Info(); err == nil && now.Sub(info.ModTime()) > tmpAge {

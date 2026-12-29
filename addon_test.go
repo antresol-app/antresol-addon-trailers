@@ -43,13 +43,13 @@ func testMP4(v byte, pad int) []byte {
 }
 
 // fakeFetcher writes testMP4 to dst (or bad bytes); block holds each fetch
-// until it is closed; fail fails every fetch.
+// until it is closed; fail is the error of every fetch.
 type fakeFetcher struct {
 	runs    atomic.Int32
 	running atomic.Int32
 	peak    atomic.Int32
 	block   chan struct{}
-	fail    bool
+	fail    error
 	notMP4  bool
 	size    int
 	mu      sync.Mutex
@@ -73,8 +73,8 @@ func (f *fakeFetcher) Fetch(ctx context.Context, url, dst string, h int) error {
 			return ctx.Err()
 		}
 	}
-	if f.fail {
-		return errors.New("fake failure")
+	if f.fail != nil {
+		return f.fail
 	}
 	if f.notMP4 {
 		return os.WriteFile(dst, []byte("<html>not a video</html>"), 0o644)
@@ -228,7 +228,7 @@ func TestHookNotHere(t *testing.T) {
 }
 
 func TestHookFailureMemo(t *testing.T) {
-	f := &fakeFetcher{fail: true}
+	f := &fakeFetcher{fail: permanentError{errors.New("fake: no such video")}}
 	e := newEnv(t, f, nil)
 	if code, _ := e.hook(keyA, pageOf(keyA), 0); code != 202 {
 		t.Fatal(code)
@@ -253,7 +253,7 @@ func TestHookFailureMemo(t *testing.T) {
 		t.Fatalf("within a day %d runs %d", code, f.runs.Load())
 	}
 	// after it: tried again
-	f.fail = false
+	f.fail = nil
 	e.cache.now = func() time.Time { return now.Add(25 * time.Hour) }
 	if code, _ := e.hook(keyA, pageOf(keyA), 0); code != 202 {
 		t.Fatal(code)
@@ -275,6 +275,42 @@ func TestHookFailureMemo(t *testing.T) {
 	if n, _ := os.ReadDir(filepath.Join(bad.cache.Dir, ".tmp")); len(n) != 0 {
 		t.Fatalf("temp dirs left: %v", n)
 	}
+}
+
+// A failure that may pass (no network, a stall) refuses the key for minutes,
+// longer after every further one; a stop of the addon is no failure.
+func TestTransientFailureIsTriedAgainSoon(t *testing.T) {
+	f := &fakeFetcher{fail: errors.New("fake: no progress")}
+	e := newEnv(t, f, nil)
+	now := time.Now()
+	e.cache.now = func() time.Time { return now }
+	ask := func(after time.Duration, want int) {
+		t.Helper()
+		now = now.Add(after)
+		if code, _ := e.hook(keyA, pageOf(keyA), 0); code != want {
+			t.Fatalf("%d, want %d", code, want)
+		}
+		e.cache.Wait()
+	}
+	ask(0, 202)
+	ask(4*time.Minute, 409)
+	ask(2*time.Minute, 202) // after 5 minutes
+	ask(9*time.Minute, 409)
+	ask(2*time.Minute, 202) // after 10
+	for range 7 {
+		ask(24*time.Hour, 202)
+	}
+	ask(23*time.Hour, 409) // a day at most
+	f.fail = nil
+	ask(2*time.Hour, 202)
+	ask(0, 200)
+
+	ctx, stop := context.WithCancel(context.Background())
+	stop()
+	e = newEnv(t, &fakeFetcher{block: make(chan struct{})}, nil)
+	e.cache.Ctx = ctx
+	ask(0, 202)
+	ask(0, 202)
 }
 
 func TestSingleflightAndTwoAtOnce(t *testing.T) {

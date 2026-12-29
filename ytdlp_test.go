@@ -7,8 +7,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -20,6 +22,7 @@ type fakeTool struct {
 	versions map[string]string
 	updated  string
 	calls    [][]string
+	envs     [][]string
 }
 
 func (f *fakeTool) run(cmd *exec.Cmd) error {
@@ -27,6 +30,7 @@ func (f *fakeTool) run(cmd *exec.Cmd) error {
 	defer f.mu.Unlock()
 	args := cmd.Args
 	f.calls = append(f.calls, args)
+	f.envs = append(f.envs, cmd.Env)
 	tool := ""
 	for _, a := range args { // nice and ionice wrap it: find it
 		if _, ok := f.versions[a]; ok {
@@ -73,7 +77,7 @@ func TestFetchArgs(t *testing.T) {
 	}
 	args := strings.Join(f.calls[0], " ")
 	for _, want := range []string{
-		y.Bundled + " --ignore-config", "--no-playlist", "--no-mtime", "--no-part", "--max-filesize 400M",
+		y.Bundled + " --ignore-config --no-plugin-dirs", "--no-playlist", "--no-mtime", "--no-part", "--max-filesize 400M",
 		"-f bv*[height<=720][vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4]", "--merge-output-format mp4",
 		"--ffmpeg-location /opt/ffmpeg", "-- https://video.example/v/1",
 	} {
@@ -175,5 +179,124 @@ func TestStallKillsTheGroup(t *testing.T) {
 	}
 	if d := time.Since(start); d > 15*time.Second {
 		t.Fatalf("took %v", d)
+	}
+}
+
+// The tool is code fetched from the net: no command of it gets the core's
+// token or key, and all of them get what the network and file names need.
+func TestToolGetsNoSecrets(t *testing.T) {
+	f := &fakeTool{versions: map[string]string{}, updated: "2026.11.30"}
+	y := newTool(t, f)
+	y.TmpDir = filepath.Join(t.TempDir(), "tmp")
+	dst := filepath.Join(t.TempDir(), "k.mp4")
+	t.Setenv("ANTRESOL_ADDON_TOKEN", "secret")
+	t.Setenv("ANTRESOL_ADDON_USER_KEY", "secret")
+	t.Setenv("LANG", "")
+	t.Setenv("LC_ALL", "")
+	t.Setenv("https_proxy", "http://proxy")
+	t.Setenv("SSL_CERT_FILE", "/ca.crt")
+	if err := y.Fetch(context.Background(), "https://video.example/v/1", dst, 720); err != nil {
+		t.Fatal(err)
+	}
+	y.Update(context.Background())
+	if len(f.envs) < 4 {
+		t.Fatalf("%d commands", len(f.envs))
+	}
+	for i, env := range f.envs {
+		all := strings.Join(env, "\n") + "\n"
+		if env == nil || strings.Contains(all, "ANTRESOL_") {
+			t.Errorf("%v gets %q", f.calls[i], env)
+		}
+		for _, want := range []string{"PATH=" + os.Getenv("PATH"), "https_proxy=http://proxy", "SSL_CERT_FILE=/ca.crt", "LANG=C.UTF-8", "TMPDIR=" + y.TmpDir + "/run-"} {
+			if !strings.Contains(all, want) {
+				t.Errorf("%v lacks %s: %q", f.calls[i], want, env)
+			}
+		}
+		if !slices.Contains(f.calls[i], "--no-plugin-dirs") {
+			t.Errorf("%v loads plugins", f.calls[i])
+		}
+	}
+}
+
+// A stopped command leaves nothing in the temp folder, whether it ends when
+// asked or has to be killed.
+func TestStoppedToolLeavesNoTempFiles(t *testing.T) {
+	for name, trap := range map[string]string{"ends": "", "is killed": "trap '' TERM\n"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("TMPDIR", filepath.Join(dir, "system"))
+			os.Mkdir(filepath.Join(dir, "system"), 0o755)
+			script := filepath.Join(dir, "yt-dlp")
+			os.WriteFile(script, []byte("#!/bin/sh\n"+trap+"mkdir \"$TMPDIR/_MEI1\"\necho x >\"$TMPDIR/_MEI1/lib\"\necho \"$TMPDIR\" >\""+dir+"/seen\"\nwhile :; do sleep 1; done\n"), 0o755)
+			y := &YtDlp{Bundled: script, ToolsDir: filepath.Join(dir, "tools"), TmpDir: filepath.Join(dir, "tmp"), Stall: time.Second}
+			if err := y.Fetch(context.Background(), "https://video.example/v/1", filepath.Join(t.TempDir(), "k.mp4"), 1080); err == nil {
+				t.Fatal("no error")
+			}
+			if seen, _ := os.ReadFile(filepath.Join(dir, "seen")); !strings.HasPrefix(string(seen), y.TmpDir+"/") {
+				t.Errorf("the tool's temp folder is %q", seen)
+			}
+			for _, d := range []string{y.TmpDir, filepath.Join(dir, "system")} {
+				if left, _ := os.ReadDir(d); len(left) != 0 {
+					t.Errorf("left in %s: %v", d, left)
+				}
+			}
+		})
+	}
+}
+
+// The limit of --version and -U holds for the tool's child too, which keeps
+// the output open.
+func TestVersionLimitHoldsForTheChild(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "yt-dlp")
+	os.WriteFile(script, []byte("#!/bin/sh\nsleep 60 &\necho $! >\""+dir+"/pid\"\nwait\n"), 0o755)
+	y := &YtDlp{Bundled: script, ToolsDir: filepath.Join(dir, "tools"), TmpDir: filepath.Join(dir, "tmp")}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	start := time.Now()
+	if v := y.version(ctx, script); v != "" {
+		t.Fatalf("version %q", v)
+	}
+	if d := time.Since(start); d > 15*time.Second {
+		t.Fatalf("took %v", d)
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, "pid"))
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// a killed orphan stays until the system has reaped it
+	for end := time.Now().Add(5 * time.Second); syscall.Kill(pid, 0) == nil; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatal("the child is still running")
+		}
+	}
+}
+
+func TestPermanentErrors(t *testing.T) {
+	for line, want := range map[string]bool{
+		"ERROR: [site] a: Video unavailable":                                                  true,
+		"ERROR: [site] a: Video unavailable. This video has been removed by the uploader":     true,
+		"ERROR: [site] a: Private video. Sign in if you've been granted access to this video": true,
+		"ERROR: [site] a: Sign in to confirm your age. This video may be inappropriate":       true,
+		"ERROR: [site] a: The uploader has not made this video available in your country":     true,
+		"ERROR: [site] a: This video isn’t available anymore":                                 true,
+		"ERROR: [site] a: Video unavailable. This content isn’t available, try again later.":  false,
+		"ERROR: [site] a: Sign in to confirm you’re not a bot":                                false,
+		"ERROR: [site] a: Requested format is not available":                                  false,
+		"ERROR: [site] a: Unable to download API page: Failed to resolve 'www.video.example'": false,
+		"ERROR: unable to download video data: HTTP Error 403: Forbidden":                     false,
+		"Traceback: video unavailable":                                                        false,
+		"":                                                                                    false,
+	} {
+		y := &YtDlp{Bundled: "yt-dlp", TmpDir: t.TempDir(), Run: func(cmd *exec.Cmd) error {
+			cmd.Stderr.Write([]byte(line + "\n"))
+			return errors.New("exit status 1")
+		}}
+		err := y.Fetch(context.Background(), "https://video.example/v/1", filepath.Join(t.TempDir(), "k.mp4"), 720)
+		if got := errors.As(err, &permanentError{}); err == nil || got != want {
+			t.Errorf("%q: permanent %v, want %v", line, got, want)
+		}
 	}
 }

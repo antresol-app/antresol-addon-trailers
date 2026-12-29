@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,10 +21,18 @@ import (
 
 const (
 	// stallAfter: a fetch whose files do not grow for this long (no first
-	// byte, a stuck download or merge) is killed.
-	stallAfter = 20 * time.Second
+	// byte, a stuck download or merge) is stopped. Longer than
+	// socketTimeout: the tool tries again after one dead connection.
+	stallAfter    = 45 * time.Second
+	socketTimeout = 30 * time.Second
 	// updateLimit bounds the tool's self-update.
 	updateLimit = 2 * time.Minute
+	// killAfter is the time a stopped command has to end by itself: the
+	// standalone tool then removes what it unpacked.
+	killAfter = 3 * time.Second
+	// waitDelay is how long a command's output may stay open after the stop
+	// or after its end: longer than killAfter, which closes it.
+	waitDelay = killAfter + 2*time.Second
 	// maxFileSize caps one trailer.
 	maxFileSize = "400M"
 	// maxErrorText caps what a failed fetch's error says of the tool's
@@ -40,6 +50,9 @@ func format(height int) string {
 // the copy in ToolsDir (updated daily) is used while it works.
 type YtDlp struct {
 	Bundled, ToolsDir string
+	// TmpDir holds a temp folder for each command that runs ("" = the
+	// system's temp folder).
+	TmpDir string
 	// FFmpeg is the ffmpeg the tool merges with ("" = from PATH).
 	FFmpeg func() string
 	// Run runs a command (nil: cmd.Run; tests).
@@ -62,16 +75,82 @@ func (y *YtDlp) Current() string {
 	return y.Bundled
 }
 
+// inherited are the variables a command gets from the addon's environment,
+// beside the LC_* ones. Everything else stays with the addon, the core's token
+// and key first of all: the updated tool is code fetched from the net.
+var inherited = []string{
+	"PATH", "HOME", "USER", "LOGNAME", "TZ", "ZONEINFO", "LANG", "LANGUAGE", "XDG_CACHE_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR",
+	"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+}
+
+// childEnv is the environment of the tool's commands, without TMPDIR.
+func childEnv() []string {
+	var env []string
+	locale := false
+	for _, kv := range os.Environ() {
+		name, value, _ := strings.Cut(kv, "=")
+		if value == "" || !slices.Contains(inherited, name) && !strings.HasPrefix(name, "LC_") {
+			continue
+		}
+		locale = locale || name == "LANG" || name == "LC_ALL"
+		env = append(env, kv)
+	}
+	if !locale {
+		// without a locale file names outside ASCII fail
+		env = append(env, "LANG=C.UTF-8")
+	}
+	return env
+}
+
+// run runs cmd with a temp folder of its own, removed after it, and in a
+// process group of its own (the standalone tool is a launcher whose child
+// does the work, and ffmpeg its child in turn). The end of cmd's context asks
+// the group to stop, and kills it killAfter later; nothing of the group is
+// left when run returns.
 func (y *YtDlp) run(cmd *exec.Cmd) error {
+	if y.TmpDir != "" {
+		if err := os.MkdirAll(y.TmpDir, 0o755); err != nil {
+			return err
+		}
+	}
+	tmp, err := os.MkdirTemp(y.TmpDir, "run-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	cmd.Env = append(childEnv(), "TMPDIR="+tmp)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var kill *time.Timer
+	cmd.Cancel = func() error {
+		group := -cmd.Process.Pid
+		kill = time.AfterFunc(killAfter, func() { syscall.Kill(group, syscall.SIGKILL) })
+		err := syscall.Kill(group, syscall.SIGTERM)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	cmd.WaitDelay = waitDelay
 	if y.Run != nil {
 		return y.Run(cmd)
 	}
-	return cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	err = cmd.Wait()
+	if kill != nil {
+		kill.Stop()
+	}
+	// what outlived the command must not keep writing
+	syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return nil // it ended well; a child of it held the output open
+	}
+	return err
 }
 
-// Fetch writes the video at url to dst, at the lowest priority, in a
-// process group of its own (the standalone tool is a launcher whose child
-// does the work, and ffmpeg its child in turn).
+// Fetch writes the video at url to dst, at the lowest priority. Its error is
+// a permanentError when the tool says that the video cannot be had.
 func (y *YtDlp) Fetch(ctx context.Context, url, dst string, maxHeight int) error {
 	ff := ""
 	if y.FFmpeg != nil {
@@ -85,9 +164,9 @@ func (y *YtDlp) Fetch(ctx context.Context, url, dst string, maxHeight int) error
 	}
 	dir := filepath.Dir(dst)
 	base := strings.TrimSuffix(filepath.Base(dst), filepath.Ext(dst))
-	args := []string{"--ignore-config", "--no-playlist", "--no-progress", "--quiet", "--no-warnings",
+	args := []string{"--ignore-config", "--no-plugin-dirs", "--no-playlist", "--no-progress", "--quiet", "--no-warnings",
 		// the file's time is when it was fetched: the cache's clock
-		"--no-mtime", "--no-part", "--socket-timeout", "30", "--max-filesize", maxFileSize,
+		"--no-mtime", "--no-part", "--socket-timeout", strconv.Itoa(int(socketTimeout.Seconds())), "--max-filesize", maxFileSize,
 		"-f", format(maxHeight), "--merge-output-format", "mp4", "--ffmpeg-location", ff,
 		"-o", filepath.Join(dir, base+".%(ext)s"), "--", url}
 	ctx, cancel := context.WithCancel(ctx)
@@ -101,17 +180,45 @@ func (y *YtDlp) Fetch(ctx context.Context, url, dst string, maxHeight int) error
 	cmd := lowPriority(exec.CommandContext(ctx, y.Current(), args...))
 	cmd.Stderr = &capped{w: &stderr, n: 4096}
 	cmd.Dir = dir
-	ownGroup(cmd)
 	if err := y.run(cmd); err != nil {
 		if stalled.Load() {
 			return fmt.Errorf("yt-dlp: no progress for %s", stall)
 		}
-		return fmt.Errorf("yt-dlp: %w: %s", err, errorLine(stderr.String()))
+		line := errorLine(stderr.String())
+		err = fmt.Errorf("yt-dlp: %w: %s", err, line)
+		if noVideo(line) {
+			err = permanentError{err}
+		}
+		return err
 	}
 	if out := filepath.Join(dir, base+".mp4"); out != dst {
 		return os.Rename(out, dst)
 	}
 	return nil
+}
+
+// permanentError is a failure that a later try will not cure.
+type permanentError struct{ error }
+
+// permanent are the marks, in lower case, of an ERROR: line about a video
+// that cannot be had: not there, removed, closed to this country or to
+// viewers who are not signed in.
+var permanent = []string{
+	"video unavailable", "video is unavailable", "video isn't available", "video is not available", "no longer available",
+	"has been removed", "has been terminated", "does not exist", "in your country",
+	"private video", "video is private", "confirm your age", "age-restricted", "members-only",
+}
+
+// transient are the marks of the site refusing this server for now: they are
+// said of an unavailable video too, and win over permanent.
+var transient = []string{"try again later", "rate-limited"}
+
+// noVideo: the tool's error line says that the video cannot be had.
+func noVideo(line string) bool {
+	// the site writes its apostrophes both ways
+	line = strings.ToLower(strings.ReplaceAll(line, "’", "'"))
+	has := func(mark string) bool { return strings.Contains(line, mark) }
+	return strings.HasPrefix(line, "error:") && slices.ContainsFunc(permanent, has) && !slices.ContainsFunc(transient, has)
 }
 
 // errorLine is what the tool's error output says in a fetch's error: its
@@ -223,7 +330,7 @@ func (y *YtDlp) Update(ctx context.Context) {
 	}
 	uctx, cancel := context.WithTimeout(ctx, updateLimit)
 	var out strings.Builder
-	cmd := lowPriority(exec.CommandContext(uctx, cp, "-U"))
+	cmd := lowPriority(exec.CommandContext(uctx, cp, "--ignore-config", "--no-plugin-dirs", "-U"))
 	w := &capped{w: &out, n: 4096}
 	cmd.Stdout, cmd.Stderr = w, w
 	if err := y.run(cmd); err != nil {
@@ -247,7 +354,7 @@ func (y *YtDlp) version(ctx context.Context, tool string) string {
 	vctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	var out strings.Builder
-	cmd := exec.CommandContext(vctx, tool, "--version")
+	cmd := exec.CommandContext(vctx, tool, "--ignore-config", "--no-plugin-dirs", "--version")
 	cmd.Stdout = &capped{w: &out, n: 256}
 	if err := y.run(cmd); err != nil {
 		return ""
@@ -268,19 +375,6 @@ func lowPriority(cmd *exec.Cmd) *exec.Cmd {
 		cmd.Path, cmd.Args = args[0], args
 	}
 	return cmd
-}
-
-// ownGroup puts cmd in a process group of its own and kills the whole
-// group when its context ends.
-func ownGroup(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-	cmd.WaitDelay = 5 * time.Second
 }
 
 // copyFile copies the executable from to to, through a temp name.

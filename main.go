@@ -49,6 +49,8 @@ func main() {
 	var ffmpeg atomic.Value
 	ffmpeg.Store(cfg.FFmpeg)
 	tool := &YtDlp{Bundled: cfg.YtDlp, ToolsDir: filepath.Join(env.DataDir, "tools"),
+		// beside the fetches' temp directories: the cache removes what is old there
+		TmpDir: filepath.Join(cacheDir, tmpName),
 		FFmpeg: func() string { s, _ := ffmpeg.Load().(string); return s }}
 	cache := &Cache{Dir: cacheDir, Fetcher: tool}
 	ready := &addonkit.Ready{}
@@ -57,7 +59,7 @@ func main() {
 	// the core stops an addon with SIGTERM and kills it 10 s later
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
-	cache.Ctx = ctx // a stop kills the fetches' process groups
+	cache.Ctx = ctx // a stop ends the fetches
 	var loops sync.WaitGroup
 	loops.Go(func() { cache.Run(ctx) })
 	if cfg.Enabled {
